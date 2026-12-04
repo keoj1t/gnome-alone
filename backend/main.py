@@ -1,0 +1,906 @@
+import asyncio
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import time
+from contextlib import asynccontextmanager, suppress
+from datetime import datetime, timezone
+from urllib.parse import parse_qsl
+
+import httpx
+from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, HTTPException, Header
+from pydantic import BaseModel, Field, HttpUrl
+from sqlalchemy import create_engine, String, Integer, Text, ForeignKey, UniqueConstraint, select, delete, Uuid, inspect, text
+from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, Session
+from backend.draw import draw_pairs
+from argon2 import PasswordHasher, Type
+from argon2.exceptions import VerificationError, InvalidHashError
+from backend.characters import CharacterIn, DEFAULT_CHARACTER
+from backend.database import ISODateTime
+from backend import supabase_auth, bot
+
+load_dotenv()
+database_url = os.getenv('DATABASE_URL', 'sqlite:///./santa.db')
+for prefix in ('postgres://', 'postgresql://'):
+    if database_url.startswith(prefix):
+        database_url = database_url.replace(prefix, 'postgresql+psycopg://', 1)
+engine = create_engine(database_url, pool_pre_ping=True,
+                       **({'connect_args': {'prepare_threshold': None}} if database_url.startswith('postgresql') else {}))
+TOKEN = os.getenv('BOT_TOKEN', '')
+session_hasher = PasswordHasher(type=Type.ID, time_cost=3, memory_cost=65536, parallelism=2)
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class User(Base):
+    __tablename__ = 'users'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    auth_user_id: Mapped[str | None] = mapped_column(Uuid(as_uuid=False), unique=True, nullable=True)
+    telegram: Mapped[str] = mapped_column(String(40), unique=True)
+    name: Mapped[str] = mapped_column(String(100))
+    avatar: Mapped[str] = mapped_column(Text, default='')
+    settings: Mapped[str] = mapped_column(Text, default='{"d":true,"m":true,"r":true}')
+
+
+class Login(Base):
+    __tablename__ = 'sessions'
+    token: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user: Mapped[int] = mapped_column(ForeignKey('users.id'))
+    expires: Mapped[int] = mapped_column()
+
+
+class SessionProof(Base):
+    __tablename__ = 'session_proofs'
+    token: Mapped[str] = mapped_column(ForeignKey('sessions.token'), primary_key=True)
+    digest: Mapped[str] = mapped_column(String(255))
+
+
+class Profile(Base):
+    __tablename__ = 'character_profiles'
+    user: Mapped[int] = mapped_column(ForeignKey('users.id'), primary_key=True)
+    username: Mapped[str] = mapped_column(String(64), default='')
+    character: Mapped[str] = mapped_column(Text, default=lambda: json.dumps(DEFAULT_CHARACTER))
+
+
+class AuthDeletionJob(Base):
+    __tablename__ = 'auth_deletion_jobs'
+    auth_user_id: Mapped[str] = mapped_column(Uuid(as_uuid=False), primary_key=True)
+    telegram: Mapped[str] = mapped_column(String(40), unique=True)
+
+
+def cleanup_auth_deletions():
+    with Session(engine) as session:
+        for job in session.scalars(select(AuthDeletionJob)).all():
+            try:
+                supabase_auth.delete_user(job.auth_user_id)
+            except HTTPException:
+                continue
+            session.delete(job)
+        session.commit()
+
+
+def character(s, uid):
+    p = s.get(Profile, uid)
+    return json.loads(p.character) if p else dict(DEFAULT_CHARACTER)
+
+
+class Group(Base):
+    __tablename__ = 'groups'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    owner: Mapped[int] = mapped_column(ForeignKey('users.id'))
+    name: Mapped[str] = mapped_column(String(100))
+    budget: Mapped[int] = mapped_column()
+    draw_at: Mapped[str] = mapped_column(ISODateTime())
+    gift_at: Mapped[str] = mapped_column(ISODateTime())
+    code: Mapped[str] = mapped_column(String(32), unique=True)
+    drawn: Mapped[int] = mapped_column(default=0)
+    revealed: Mapped[int] = mapped_column(default=0)
+    reminded: Mapped[int] = mapped_column(default=0)
+
+
+class Member(Base):
+    __tablename__ = 'members'
+    __table_args__ = (UniqueConstraint('group', 'user'),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    group: Mapped[int] = mapped_column(ForeignKey('groups.id'))
+    user: Mapped[int] = mapped_column(ForeignKey('users.id'))
+    wishlist: Mapped[str] = mapped_column(Text, default='[]')
+    avoid: Mapped[str] = mapped_column(Text, default='')
+
+
+class Pair(Base):
+    __tablename__ = 'pairs'
+    __table_args__ = (UniqueConstraint('group', 'giver'), UniqueConstraint('group', 'receiver'))
+    id: Mapped[int] = mapped_column(primary_key=True)
+    group: Mapped[int] = mapped_column(ForeignKey('groups.id'))
+    giver: Mapped[int] = mapped_column(ForeignKey('users.id'))
+    receiver: Mapped[int] = mapped_column(ForeignKey('users.id'))
+    bought: Mapped[int] = mapped_column(default=0)
+    received: Mapped[int] = mapped_column(default=0)
+
+
+class Exclusion(Base):
+    __tablename__ = 'exclusions'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    group: Mapped[int] = mapped_column(ForeignKey('groups.id'))
+    a: Mapped[int] = mapped_column()
+    b: Mapped[int] = mapped_column()
+
+
+class Message(Base):
+    __tablename__ = 'messages'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    pair: Mapped[int] = mapped_column(ForeignKey('pairs.id'))
+    sender: Mapped[int] = mapped_column(ForeignKey('users.id'))
+    text: Mapped[str] = mapped_column(Text)
+
+
+class Delivery(Base):
+    __tablename__ = 'gift_deliveries'
+    pair: Mapped[int] = mapped_column(ForeignKey('pairs.id'), primary_key=True)
+    title: Mapped[str] = mapped_column(String(200))
+    image: Mapped[str] = mapped_column(Text, default='')
+    character: Mapped[str] = mapped_column(Text)
+    opened: Mapped[int] = mapped_column(default=0)
+
+
+class Notice(Base):
+    __tablename__ = 'notices'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user: Mapped[int] = mapped_column(ForeignKey('users.id'))
+    text: Mapped[str] = mapped_column(Text)
+    kind: Mapped[str] = mapped_column(String(1))
+    sent: Mapped[int] = mapped_column(default=0)
+    attempts: Mapped[int] = mapped_column(default=0)
+
+
+class DrawState(Base):
+    __tablename__ = 'draw_states'
+    group: Mapped[int] = mapped_column(ForeignKey('groups.id'), primary_key=True)
+    ready: Mapped[int] = mapped_column(default=1)
+    error: Mapped[str] = mapped_column(Text, default='')
+
+
+class DrawArchive(Base):
+    __tablename__ = 'draw_archives'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    group: Mapped[int] = mapped_column(ForeignKey('groups.id'))
+    created: Mapped[int] = mapped_column()
+    revealed: Mapped[int] = mapped_column()
+    payload: Mapped[str] = mapped_column(Text)
+
+
+class DrawRuntime(Base):
+    __tablename__ = 'draw_runtime'
+    group: Mapped[int] = mapped_column(ForeignKey('groups.id'), primary_key=True)
+    version: Mapped[int] = mapped_column(default=1)
+    performed_at: Mapped[str | None] = mapped_column(ISODateTime(), nullable=True)
+
+
+def draw_runtime(s, gid, persist=True):
+    runtime = s.get(DrawRuntime, gid)
+    if not runtime:
+        # Preserve old clients' version numbers during the transition away from archives.
+        version = 1 + len(list(s.scalars(select(DrawArchive.id).where(DrawArchive.group == gid))))
+        runtime = DrawRuntime(group=gid, version=version)
+        if persist:
+            s.add(runtime)
+    return runtime
+
+
+def draw_state(s, gid):
+    state = s.get(DrawState, gid)
+    if not state:
+        state = DrawState(group=gid, ready=1, error='')
+        s.add(state)
+    return state
+
+
+def db():
+    with Session(engine) as s:
+        yield s
+
+
+def current(authorization: str = Header(default=''), s: Session = Depends(db)):
+    token = authorization.removeprefix('Bearer ')
+    if supabase_auth.enabled():
+        identity = supabase_auth.identity(token)
+        user = s.scalar(select(User).where(User.auth_user_id == identity['id']))
+        if not user or user.telegram != identity.get('app_metadata', {}).get('telegram_id'):
+            raise HTTPException(401, 'Сессия больше не действует')
+        return user
+    login = s.get(Login, hashlib.sha256(token.encode()).hexdigest())
+    if not login or login.expires < time.time():
+        raise HTTPException(401, 'Откройте приложение через Telegram')
+    proof = s.get(SessionProof, login.token)
+    try:
+        if not proof or not session_hasher.verify(proof.digest, token):
+            raise HTTPException(401, 'Войдите через Telegram заново')
+    except (VerificationError, InvalidHashError):
+        raise HTTPException(401, 'Недействительная сессия')
+    return s.get(User, login.user)
+
+
+def member(s, gid, uid, owner=False):
+    g = s.get(Group, gid)
+    m = s.scalar(select(Member).where(Member.group == gid, Member.user == uid))
+    if not g or not m or (owner and g.owner != uid):
+        raise HTTPException(403, 'Нет доступа к группе')
+    return g, m
+
+
+def check_round(s, gid, expected=None):
+    # Serialize pair mutations with redraw and reject delayed actions from an old screen.
+    s.scalar(select(Group).where(Group.id == gid).with_for_update().execution_options(populate_existing=True))
+    version = draw_runtime(s, gid).version
+    if expected is not None and expected != version:
+        raise HTTPException(409, 'Жеребьёвка изменилась. Обновите группу: действие старого раунда не сохранено.')
+
+
+def notice(s, uid, text, kind):
+    s.add(Notice(user=uid, text=text, kind=kind))
+
+
+def perform_draw(s, g, manual=False):
+    if g.drawn:
+        raise HTTPException(409, 'Жеребьёвка уже проведена')
+    state = draw_state(s, g.id)
+    if not state.ready and not manual:
+        raise HTTPException(409, 'Сначала завершите настройку исключений')
+    users = list(s.scalars(select(Member.user).where(Member.group == g.id)))
+    exclusions = s.scalars(select(Exclusion).where(Exclusion.group == g.id)).all()
+    try:
+        pairs = draw_pairs(users, [(e.a, e.b) for e in exclusions] + [(e.b, e.a) for e in exclusions])
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    for a, b in pairs.items():
+        s.add(Pair(group=g.id, giver=a, receiver=b))
+        notice(s, a, f'Жеребьёвка в «{g.name}» состоялась! Откройте приложение.', 'd')
+    g.drawn = 1
+    state.ready = 1
+    state.error = ''
+    draw_runtime(s, g.id).performed_at = datetime.now(timezone.utc).isoformat()
+
+
+async def worker():
+    while True:
+        try:
+            if supabase_auth.enabled():
+                await asyncio.to_thread(cleanup_auth_deletions)
+            with Session(engine) as s:
+                now = datetime.now(timezone.utc)
+                for g in s.scalars(select(Group).with_for_update(skip_locked=True)):
+                    state = draw_state(s, g.id)
+                    if not g.drawn and state.ready and datetime.fromisoformat(g.draw_at) <= now:
+                        try:
+                            perform_draw(s, g)
+                        except HTTPException as e:
+                            if state.error != str(e.detail):
+                                state.error = str(e.detail)
+                                notice(s, g.owner, f'Жеребьёвка «{g.name}» не состоялась: {e.detail} Измените исключения и повторите запуск.', 'd')
+                            continue
+                    if not g.reminded and 0 <= (datetime.fromisoformat(g.gift_at) - now).total_seconds() <= 86400:
+                        for uid in s.scalars(select(Member.user).where(Member.group == g.id)):
+                            notice(s, uid, f'Скоро вручение подарков в «{g.name}»!', 'r')
+                        g.reminded = 1
+                s.commit()
+            if TOKEN:
+                async with httpx.AsyncClient(timeout=15) as client:
+                    with Session(engine) as s:
+                        for n in s.scalars(select(Notice).where(Notice.sent == 0, Notice.attempts < 5).with_for_update(skip_locked=True)).all():
+                            u = s.get(User, n.user)
+                            if not json.loads(u.settings).get(n.kind, True):
+                                n.sent = 1
+                                continue
+                            n.attempts += 1
+                            try:
+                                response = await client.post(f'https://api.telegram.org/bot{TOKEN}/sendMessage', json={'chat_id': u.telegram, 'text': n.text})
+                                n.sent = int(response.is_success)
+                            except httpx.HTTPError:
+                                pass
+                        s.commit()
+        except Exception:
+            import logging
+            logging.exception('Background job failed')
+        await asyncio.sleep(30)
+
+
+@asynccontextmanager
+async def lifespan(app):
+    if supabase_auth.enabled():
+        for key in ('SUPABASE_URL', 'SUPABASE_ANON_KEY', 'SUPABASE_SERVICE_ROLE_KEY', 'SUPABASE_TELEGRAM_SECRET', 'DATABASE_URL', 'BOT_TOKEN'):
+            if not os.getenv(key):
+                raise RuntimeError('Missing required server environment variable: ' + key)
+        if os.getenv('DEV_AUTH') == 'true' or not database_url.startswith('postgresql'):
+            raise RuntimeError('Supabase production requires PostgreSQL and DEV_AUTH=false')
+    if os.getenv('AUTO_CREATE_TABLES', 'true') == 'true':
+        if supabase_auth.enabled():
+            raise RuntimeError('Run supabase_init.sql and set AUTO_CREATE_TABLES=false')
+        Base.metadata.create_all(engine)
+        # Upgrade existing local development databases without touching user data.
+        if engine.dialect.name == 'sqlite' and 'auth_user_id' not in {c['name'] for c in inspect(engine).get_columns('users')}:
+            with engine.begin() as connection:
+                connection.execute(text('ALTER TABLE users ADD COLUMN auth_user_id CHAR(32)'))
+                connection.execute(text('CREATE UNIQUE INDEX IF NOT EXISTS users_auth_user_id_key ON users(auth_user_id)'))
+    if bot.webhook_enabled():
+        bot.webhook_config()  # Fail early on invalid configuration, before creating tasks.
+    tasks = [asyncio.create_task(worker(), name='exchange-scheduler')]
+    if bot.webhook_enabled():
+        tasks.append(asyncio.create_task(bot.configure_webhook(), name='telegram-webhook-setup'))
+    try:
+        yield
+    finally:
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            with suppress(asyncio.CancelledError):
+                await task
+        # Leave webhook registered: incoming Telegram requests can wake a free service.
+
+
+app = FastAPI(title='Gnome Alone API', lifespan=lifespan)
+app.add_middleware(CORSMiddleware,
+                   allow_origins=[x.strip().rstrip('/') for x in os.getenv('CORS_ORIGINS', 'http://localhost:5173,http://127.0.0.1:5173').split(',') if x.strip()],
+                   allow_methods=['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+                   allow_headers=['Authorization', 'Content-Type'])
+
+
+@app.get('/health')
+@app.get('/api/health')
+def health(s=Depends(db)):
+    s.execute(text('SELECT 1 FROM public.users LIMIT 1') if engine.dialect.name == 'postgresql' else text('SELECT 1'))
+    return {'ok': True}
+
+
+@app.post(bot.WEBHOOK_PATH)
+async def telegram_webhook(update: dict, x_telegram_bot_api_secret_token: str = Header(default='')):
+    if not bot.webhook_enabled():
+        raise HTTPException(404)
+    secret = bot.webhook_secret()
+    if not secrets.compare_digest(secret, x_telegram_bot_api_secret_token):
+        raise HTTPException(403, 'Invalid webhook secret')
+    # Telegram executes sendMessage from a JSON webhook response. No polling,
+    # extra process or second outbound request is needed to answer /start.
+    return bot.start_reply(update, os.environ['APP_URL']) or {'ok': True}
+
+
+class AuthIn(BaseModel):
+    init_data: str = Field(default='', max_length=16384)
+    dev_id: str = Field(default='1', max_length=30)
+
+
+def telegram_identity(data: AuthIn):
+    if data.init_data:
+        values = dict(parse_qsl(data.init_data, keep_blank_values=True))
+        signature = values.pop('hash', '')
+        secret = hmac.new(b'WebAppData', TOKEN.encode(), hashlib.sha256).digest()
+        check = '\n'.join(f'{k}={v}' for k, v in sorted(values.items()))
+        expected = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
+        try:
+            age = time.time() - int(values.get('auth_date', 0))
+            if not TOKEN or not hmac.compare_digest(signature, expected) or not -30 <= age <= 3600:
+                raise ValueError()
+            profile = json.loads(values['user'])
+            tid, name, avatar = str(profile['id']), ' '.join(filter(None, [profile['first_name'], profile.get('last_name', '')])), profile.get('photo_url', '')
+            username = profile.get('username', '')
+        except (ValueError, KeyError, TypeError):
+            raise HTTPException(401, 'Неверная или устаревшая подпись Telegram')
+    elif os.getenv('DEV_AUTH') == 'true':
+        tid, name, avatar = 'dev-' + data.dev_id, 'Участник ' + data.dev_id, ''
+        username = ''
+    else:
+        raise HTTPException(401, 'Войдите через Telegram')
+    return tid, name, avatar, username
+
+
+@app.post('/api/auth')
+def auth(data: AuthIn, s: Session = Depends(db)):
+    tid, name, avatar, username = telegram_identity(data)
+    if supabase_auth.enabled() and s.scalar(select(AuthDeletionJob).where(AuthDeletionJob.telegram == tid)):
+        raise HTTPException(409, 'Удаление аккаунта ещё завершается. Попробуйте позже.')
+    u = s.scalar(select(User).where(User.telegram == tid))
+    if not u:
+        u = User(telegram=tid, name=name, avatar=avatar)
+        s.add(u)
+        s.flush()
+    else:
+        u.name, u.avatar = name, avatar
+    p = s.get(Profile, u.id)
+    if not p:
+        p = Profile(user=u.id)
+        s.add(p)
+    p.username = username
+    if supabase_auth.enabled():
+        # Retry-safe lookup if Auth creation succeeded but the app transaction did not.
+        auth_id = u.auth_user_id or s.scalar(text('SELECT id FROM public.profiles WHERE telegram_id = :tid'), {'tid': tid})
+        u.auth_user_id, result = supabase_auth.sign_in(tid, name, avatar, username, auth_id)
+        s.commit()
+        return result
+    raw = secrets.token_urlsafe(32)
+    selector = hashlib.sha256(raw.encode()).hexdigest()
+    s.add(Login(token=selector, user=u.id, expires=int(time.time()) + 30 * 86400))
+    s.flush()
+    s.add(SessionProof(token=selector, digest=session_hasher.hash(raw)))
+    s.commit()
+    return {'token': raw, 'expires': int(time.time()) + 30 * 86400}
+
+
+@app.post('/api/auth/resume')
+def resume(data: AuthIn, authorization: str = Header(default=''), u=Depends(current), s=Depends(db)):
+    tid, name, avatar, username = telegram_identity(data)
+    if tid != u.telegram:
+        raise HTTPException(401, 'Сессия принадлежит другому Telegram-аккаунту')
+    raw = authorization.removeprefix('Bearer ')
+    if supabase_auth.enabled():
+        u.name, u.avatar = name, avatar
+        profile = s.get(Profile, u.id)
+        if profile:
+            profile.username = username
+        s.commit()
+        # Access token expiry is unchanged; frontend refreshes using its refresh token.
+        return {'ok': True}
+    login = s.get(Login, hashlib.sha256(raw.encode()).hexdigest())
+    login.expires = int(time.time()) + 30 * 86400
+    u.name, u.avatar = name, avatar
+    profile = s.get(Profile, u.id)
+    if not profile:
+        profile = Profile(user=u.id)
+        s.add(profile)
+    profile.username = username
+    s.commit()
+    return {'ok': True, 'expires': login.expires}
+
+
+class RefreshIn(BaseModel):
+    refresh_token: str = Field(min_length=1, max_length=8192)
+
+
+@app.post('/api/auth/refresh')
+def refresh_session(data: RefreshIn, s=Depends(db)):
+    if not supabase_auth.enabled():
+        raise HTTPException(401, 'Повторите вход через Telegram')
+    result = supabase_auth.refresh(data.refresh_token)
+    identity = result['user']
+    user = s.scalar(select(User).where(User.auth_user_id == identity['id']))
+    if not user or user.telegram != identity.get('app_metadata', {}).get('telegram_id'):
+        raise HTTPException(401, 'Сессия больше не действует')
+    return supabase_auth.session(result)
+
+
+@app.get('/api/me')
+def me(u=Depends(current), s=Depends(db)):
+    p = s.get(Profile, u.id)
+    return {'id': u.id, 'name': u.name, 'username': p.username if p else '', 'character': character(s, u.id), 'avatar': u.avatar, 'telegram_linked': not u.telegram.startswith(('dev-', 'deleted-')), 'settings': json.loads(u.settings)}
+
+
+@app.put('/api/me/character')
+def save_character(data: CharacterIn, u=Depends(current), s=Depends(db)):
+    p = s.get(Profile, u.id)
+    if not p:
+        p = Profile(user=u.id)
+        s.add(p)
+    p.character = data.model_dump_json()
+    s.commit()
+    return data.model_dump()
+
+
+class SettingsIn(BaseModel):
+    d: bool = True
+    m: bool = True
+    r: bool = True
+
+
+@app.put('/api/me/settings')
+def settings(data: SettingsIn, u=Depends(current), s=Depends(db)):
+    u.settings = data.model_dump_json()
+    s.commit()
+    return {'ok': True}
+
+
+class GroupIn(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    budget: int = Field(gt=0, le=100000000)
+    draw_at: datetime
+    gift_at: datetime
+    setup_pending: bool = False
+
+
+@app.post('/api/groups')
+def create(data: GroupIn, u=Depends(current), s=Depends(db)):
+    if not data.draw_at.tzinfo or not data.gift_at.tzinfo or data.gift_at <= data.draw_at:
+        raise HTTPException(422, 'Дата вручения должна быть позже жеребьёвки; укажите часовой пояс')
+    g = Group(owner=u.id, name=data.name, budget=data.budget, draw_at=data.draw_at.isoformat(), gift_at=data.gift_at.isoformat(), code=secrets.token_hex(5).upper())
+    s.add(g)
+    s.flush()
+    s.add(Member(group=g.id, user=u.id))
+    s.add(DrawState(group=g.id, ready=int(not data.setup_pending), error=''))
+    s.commit()
+    return {'id': g.id}
+
+
+@app.get('/api/groups')
+def groups(u=Depends(current), s=Depends(db)):
+    return [{'id': g.id, 'name': g.name} for g in s.scalars(select(Group).join(Member, Member.group == Group.id).where(Member.user == u.id))]
+
+
+class JoinIn(BaseModel):
+    code: str
+
+
+@app.post('/api/groups/join')
+def join(data: JoinIn, u=Depends(current), s=Depends(db)):
+    g = s.scalar(select(Group).where(Group.code == data.code.strip().upper()).with_for_update())
+    if not g:
+        raise HTTPException(404, 'Код не найден')
+    if s.scalar(select(Member).where(Member.group == g.id, Member.user == u.id)):
+        return {'id': g.id}
+    if g.drawn:
+        raise HTTPException(409, 'Жеребьёвка уже прошла')
+    s.add(Member(group=g.id, user=u.id))
+    s.commit()
+    return {'id': g.id}
+
+
+@app.get('/api/groups/{gid}')
+def group(gid: int, u=Depends(current), s=Depends(db)):
+    g, m = member(s, gid, u.id)
+    g = s.scalar(select(Group).where(Group.id == gid).with_for_update(read=True).execution_options(populate_existing=True))
+    members = s.scalars(select(Member).where(Member.group == gid)).all()
+    pairs = s.scalars(select(Pair).where(Pair.group == gid)).all()
+    mine = next((p for p in pairs if p.giver == u.id), None)
+    incoming = next((p for p in pairs if p.receiver == u.id), None)
+    recipient = None
+    if mine:
+        person = s.get(User, mine.receiver)
+        wish = next(x for x in members if x.user == mine.receiver)
+        recipient = {'name': person.name, 'avatar': person.avatar, 'wishlist': json.loads(wish.wishlist), 'avoid': wish.avoid, 'bought': bool(mine.bought), 'received': bool(mine.received)}
+    state = draw_state(s, gid)
+    incoming_record = s.get(Delivery, incoming.id) if incoming else None
+    prepared = sum(bool(s.get(Delivery, p.id)) for p in pairs)
+    runtime = draw_runtime(s, gid, persist=False)
+    round_number = runtime.version
+    published = bool(g.revealed and s.scalar(select(Group.revealed).where(Group.id == gid)))
+    return {'id': g.id, 'name': g.name, 'budget': g.budget, 'draw_at': g.draw_at, 'gift_at': g.gift_at, 'code': g.code, 'owner': g.owner == u.id, 'drawn': bool(g.drawn), 'revealed': published, 'round': round_number, 'drawn_at': runtime.performed_at, 'setup_pending': not bool(state.ready), 'draw_error': state.error, 'members': [{'id': x.user, 'name': s.get(User, x.user).name, 'ready': bool(json.loads(x.wishlist)), 'avatar': s.get(User, x.user).avatar, 'character': character(s, x.user)} for x in members], 'wishlist': json.loads(m.wishlist), 'avoid': m.avoid, 'recipient': recipient, 'received': bool(incoming and incoming.received), 'gift_available': bool(incoming_record and published), 'gift_opened': bool(incoming_record and incoming_record.opened), 'progress': {'bought': sum(p.bought for p in pairs), 'received': sum(p.received for p in pairs), 'total': len(members), 'prepared': prepared}, 'exclusions': [{'a': e.a, 'b': e.b} for e in s.scalars(select(Exclusion).where(Exclusion.group == gid))] if g.owner == u.id else [], 'pairs': []}
+
+
+class WishItem(BaseModel):
+    t: str = Field(min_length=1, max_length=200)
+    c: str = Field(default='', max_length=1000)
+    l: str = Field(default='', max_length=2000, pattern=r'^(https?://\S+)?$')
+    image: str = Field(default='', max_length=2000, pattern=r'^(https://\S+)?$')
+    description: str = Field(default='', max_length=1000)
+    price: float | None = Field(default=None, gt=0, lt=1e10)
+    currency: str = Field(default='', max_length=8)
+    market: str = Field(default='', max_length=20)
+    fetched_at: int | None = None
+
+
+class WishIn(BaseModel):
+    items: list[WishItem] = Field(max_length=50)
+    avoid: str = Field(default='', max_length=2000)
+
+
+class ProductIn(BaseModel):
+    value: str = Field(min_length=1, max_length=2000)
+    market: str = Field(default='', pattern=r'^(auto|wb|ozon|kaspi|)$')
+
+
+@app.post('/api/products/import')
+async def product_import(data: ProductIn, u=Depends(current)):
+    from backend.products import import_product, resolve_product, ProductError
+    try:
+        return await resolve_product(data.value, data.market)
+    except (ProductError, ValueError) as e:
+        raise HTTPException(422, str(e))
+
+
+@app.put('/api/groups/{gid}/wishlist')
+def wishlist(gid: int, data: WishIn, u=Depends(current), s=Depends(db)):
+    _, m = member(s, gid, u.id)
+    m.wishlist, m.avoid = json.dumps([i.model_dump() for i in data.items]), data.avoid
+    s.commit()
+    return {'ok': True}
+
+
+class ExclusionIn(BaseModel):
+    a: int
+    b: int
+
+
+def validate_exclusions(s, gid, data):
+    ids = set(s.scalars(select(Member.user).where(Member.group == gid)))
+    if any(e.a == e.b or e.a not in ids or e.b not in ids for e in data):
+        raise HTTPException(422, 'Выберите разных участников этой группы')
+    blocked = [(e.a, e.b) for e in data] + [(e.b, e.a) for e in data]
+    if data:
+        try:
+            draw_pairs(ids, blocked)
+        except ValueError:
+            raise HTTPException(422, 'Такое исключение не сохранено: с ним жеребьёвка невозможна. Уберите часть выбранных людей или исключений.')
+    return ids, blocked
+
+
+@app.post('/api/groups/{gid}/exclusions/check')
+def check_exclusions(gid: int, data: list[ExclusionIn], u=Depends(current), s=Depends(db)):
+    member(s, gid, u.id, True)
+    validate_exclusions(s, gid, data)
+    return {'ok': True}
+
+
+@app.put('/api/groups/{gid}/exclusions')
+def exclusions(gid: int, data: list[ExclusionIn], u=Depends(current), s=Depends(db)):
+    g, _ = member(s, gid, u.id, True)
+    g = s.scalar(select(Group).where(Group.id == gid).with_for_update().execution_options(populate_existing=True))
+    if g.drawn:
+        raise HTTPException(422, 'Проверьте участников; после жеребьёвки исключения недоступны')
+    validate_exclusions(s, gid, data)
+    s.execute(delete(Exclusion).where(Exclusion.group == gid))
+    s.add_all([Exclusion(group=gid, a=e.a, b=e.b) for e in data])
+    draw_state(s, gid).error = ''
+    s.commit()
+    return {'ok': True}
+
+
+@app.post('/api/groups/{gid}/draw')
+def draw(gid: int, u=Depends(current), s=Depends(db)):
+    member(s, gid, u.id, True)
+    g = s.scalar(select(Group).where(Group.id == gid).with_for_update().execution_options(populate_existing=True))
+    try:
+        perform_draw(s, g, manual=True)
+    except HTTPException as e:
+        if e.status_code == 422:
+            draw_state(s, gid).error = str(e.detail)
+            s.commit()
+        raise
+    s.commit()
+    return {'ok': True}
+
+
+@app.post('/api/groups/{gid}/draw/setup/complete')
+def complete_setup(gid: int, u=Depends(current), s=Depends(db)):
+    g, _ = member(s, gid, u.id, True)
+    if g.drawn:
+        raise HTTPException(409, 'Жеребьёвка уже прошла')
+    draw_state(s, gid).ready = 1
+    s.commit()
+    return {'ok': True}
+
+
+class RedrawIn(BaseModel):
+    confirm: bool = False
+    exclusions: list[ExclusionIn] | None = Field(default=None, max_length=1000)
+
+
+@app.post('/api/groups/{gid}/draw/again')
+def redraw(gid: int, data: RedrawIn, u=Depends(current), s=Depends(db)):
+    member(s, gid, u.id, True)
+    g = s.scalar(select(Group).where(Group.id == gid).with_for_update().execution_options(populate_existing=True))
+    if not data.confirm or not g.drawn:
+        raise HTTPException(409, 'Подтвердите новую жеребьёвку')
+    old = s.scalars(select(Pair).where(Pair.group == gid)).all()
+    users = list(s.scalars(select(Member.user).where(Member.group == gid)))
+    rules = data.exclusions
+    if rules is None:
+        rules = [ExclusionIn(a=e.a, b=e.b) for e in s.scalars(select(Exclusion).where(Exclusion.group == gid))]
+    _, blocked = validate_exclusions(s, gid, rules)
+    old_map = {p.giver: p.receiver for p in old}
+    try:
+        replacement = draw_pairs(users, blocked + list(old_map.items()))
+    except ValueError:
+        replacement = draw_pairs(users, blocked)
+        if replacement == old_map:
+            for edge in old_map.items():
+                try:
+                    replacement = draw_pairs(users, blocked + [edge])
+                    break
+                except ValueError:
+                    pass
+            else:
+                raise HTTPException(422, 'С этими исключениями возможен только текущий вариант. Измените исключения для новой жеребьёвки.')
+    old_ids = [p.id for p in old]
+    s.execute(delete(Message).where(Message.pair.in_(old_ids)))
+    s.execute(delete(Delivery).where(Delivery.pair.in_(old_ids)))
+    s.execute(delete(Pair).where(Pair.group == gid))
+    s.execute(delete(Exclusion).where(Exclusion.group == gid))
+    s.add_all([Exclusion(group=gid, a=e.a, b=e.b) for e in rules])
+    s.flush()
+    for giver, receiver in replacement.items():
+        s.add(Pair(group=gid, giver=giver, receiver=receiver))
+        notice(s, giver, f'В «{g.name}» новая жеребьёвка. Проверьте нового получателя!', 'd')
+    g.revealed = 0
+    runtime = draw_runtime(s, gid)
+    runtime.version += 1
+    runtime.performed_at = datetime.now(timezone.utc).isoformat()
+    draw_state(s, gid).error = ''
+    s.commit()
+    return {'ok': True}
+
+
+@app.post('/api/groups/{gid}/announce')
+def announce(gid: int, u=Depends(current), s=Depends(db)):
+    member(s, gid, u.id, True)
+    g = s.scalar(select(Group).where(Group.id == gid).with_for_update().execution_options(populate_existing=True))
+    pairs = s.scalars(select(Pair).where(Pair.group == gid)).all()
+    if not g.drawn or datetime.now(timezone.utc) < datetime.fromisoformat(g.gift_at):
+        raise HTTPException(409, 'Анонс доступен с даты вручения')
+    if not pairs or not all(p.bought and s.get(Delivery, p.id) for p in pairs):
+        raise HTTPException(409, 'Сначала каждый должен отметить покупку и подготовить подарок для истории')
+    return reveal(gid, u, s)
+
+
+class StatusIn(BaseModel):
+    value: bool
+    round: int | None = None
+
+
+@app.put('/api/groups/{gid}/status/{kind}')
+def status(gid: int, kind: str, data: StatusIn, u=Depends(current), s=Depends(db)):
+    g, _ = member(s, gid, u.id)
+    check_round(s, gid, data.round)
+    if kind not in ('bought', 'received'):
+        raise HTTPException(404)
+    field = Pair.giver if kind == 'bought' else Pair.receiver
+    p = s.scalar(select(Pair).where(Pair.group == gid, field == u.id))
+    if not p:
+        raise HTTPException(409, 'Дождитесь жеребьёвки')
+    if kind == 'bought' and g.revealed:
+        raise HTTPException(409, 'После анонса покупка уже подтверждена')
+    if kind == 'received':
+        raise HTTPException(409, 'Получение отмечается после завершения истории вручения')
+    setattr(p, kind, int(data.value))
+    s.commit()
+    return {'ok': True}
+
+
+def conversation(s, gid, uid, mode):
+    member(s, gid, uid)
+    if mode not in ('santa', 'gift'):
+        raise HTTPException(404)
+    field = Pair.receiver if mode == 'santa' else Pair.giver
+    p = s.scalar(select(Pair).where(Pair.group == gid, field == uid))
+    if not p:
+        raise HTTPException(409, 'Чат появится после жеребьёвки')
+    return p
+
+
+@app.get('/api/groups/{gid}/chat/{mode}')
+def messages(gid: int, mode: str, u=Depends(current), s=Depends(db)):
+    p = conversation(s, gid, u.id, mode)
+    return [{'id': m.id, 'w': 'me' if m.sender == u.id else 'th', 't': m.text} for m in s.scalars(select(Message).where(Message.pair == p.id).order_by(Message.id))]
+
+
+class MessageIn(BaseModel):
+    text: str = Field(min_length=1, max_length=4000)
+    round: int | None = None
+
+
+@app.post('/api/groups/{gid}/chat/{mode}')
+def send(gid: int, mode: str, data: MessageIn, u=Depends(current), s=Depends(db)):
+    member(s, gid, u.id)
+    check_round(s, gid, data.round)
+    p = conversation(s, gid, u.id, mode)
+    s.add(Message(pair=p.id, sender=u.id, text=data.text))
+    notice(s, p.receiver if p.giver == u.id else p.giver, 'Новое анонимное сообщение. Откройте Gnome Alone.', 'm')
+    s.commit()
+    return {'ok': True}
+
+
+@app.post('/api/groups/{gid}/reveal')
+def reveal(gid: int, u=Depends(current), s=Depends(db)):
+    g, _ = member(s, gid, u.id, True)
+    if not g.drawn or datetime.now(timezone.utc) < datetime.fromisoformat(g.gift_at):
+        raise HTTPException(409, 'Раскрытие доступно в день вручения')
+    pairs = s.scalars(select(Pair).where(Pair.group == gid)).all()
+    if not pairs or not all(p.bought and s.get(Delivery, p.id) for p in pairs):
+        raise HTTPException(409, 'Сначала все должны купить подарок и подготовить историю вручения')
+    if not g.revealed:
+        records = s.scalars(select(Delivery).join(Pair, Pair.id == Delivery.pair).where(Pair.group == gid)).all()
+        for record in records:
+            record.opened = 0
+        for uid in s.scalars(select(Member.user).where(Member.group == gid)):
+            notice(s, uid, f'В «{g.name}» раскрыли Санту! Откройте свою историю вручения.', 'd')
+    g.revealed = 1
+    s.commit()
+    return {'ok': True}
+
+
+@app.delete('/api/me')
+def remove(u=Depends(current), s=Depends(db)):
+    if supabase_auth.enabled() and u.auth_user_id:
+        # Detach first: Auth deletion cascades profiles, but exchange rows must survive.
+        s.add(AuthDeletionJob(auth_user_id=u.auth_user_id, telegram=u.telegram))
+        u.auth_user_id = None
+    # Remove all personal data while retaining the anonymous exchange structure.
+    s.execute(delete(SessionProof).where(SessionProof.token.in_(select(Login.token).where(Login.user == u.id))))
+    s.execute(delete(Login).where(Login.user == u.id))
+    s.execute(delete(Notice).where(Notice.user == u.id))
+    s.execute(delete(Profile).where(Profile.user == u.id))
+    s.execute(delete(Delivery).where(Delivery.pair.in_(select(Pair.id).where(Pair.giver == u.id))))
+    s.execute(delete(Message).where(Message.sender == u.id))
+    for archive in s.scalars(select(DrawArchive)):
+        payload = json.loads(archive.payload)
+        for pair in payload:
+            pair['messages'] = [m for m in pair['messages'] if m['sender'] != u.id]
+            if pair['giver'] == u.id:
+                pair['delivery'] = None
+        archive.payload = json.dumps(payload)
+    for m in s.scalars(select(Member).where(Member.user == u.id)):
+        m.wishlist, m.avoid = '[]', ''
+    u.name, u.avatar, u.telegram, u.settings = 'Удалённый участник', '', 'deleted-' + secrets.token_hex(16), '{}'
+    s.commit()
+    if supabase_auth.enabled():
+        cleanup_auth_deletions()
+    return {'ok': True}
+
+class DeliveryIn(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    image: str = Field(default='', max_length=2000, pattern=r'^(https://\S+)?$')
+    round: int | None = None
+
+
+@app.put('/api/groups/{gid}/delivery')
+def deliver(gid: int, data: DeliveryIn, u=Depends(current), s=Depends(db)):
+    member(s, gid, u.id)
+    check_round(s, gid, data.round)
+    p = conversation(s, gid, u.id, 'gift')
+    if s.get(Group, gid).revealed:
+        raise HTTPException(409, 'После анонса подарок уже нельзя менять')
+    skin_snapshot = json.dumps(character(s, u.id))
+    record = s.get(Delivery, p.id)
+    if record and record.opened:
+        raise HTTPException(409, 'Получатель уже открыл подарок')
+    if not record:
+        record = Delivery(pair=p.id)
+        s.add(record)
+    record.title, record.image = data.title.strip(), data.image
+    record.character = skin_snapshot
+    s.commit()
+    return {'ok': True}
+
+
+@app.get('/api/groups/{gid}/delivery/{direction}')
+def delivery(gid: int, direction: str, u=Depends(current), s=Depends(db)):
+    if direction not in ('incoming', 'outgoing'):
+        raise HTTPException(404)
+    p = conversation(s, gid, u.id, 'santa' if direction == 'incoming' else 'gift')
+    record = s.get(Delivery, p.id)
+    if not record:
+        return None
+    g = s.get(Group, gid)
+    if direction == 'incoming' and not g.revealed:
+        return None
+    disclosed = bool(g.revealed or direction == 'outgoing')
+    return {'title': record.title, 'image': record.image, 'opened': bool(record.opened), 'character': json.loads(record.character) if disclosed else dict(DEFAULT_CHARACTER), 'anonymous': not disclosed, 'giver_name': s.get(User, p.giver).name if g.revealed else ''}
+
+
+class RoundIn(BaseModel):
+    round: int | None = None
+
+
+@app.post('/api/groups/{gid}/delivery/open')
+def open_delivery(gid: int, data: RoundIn | None = None, u=Depends(current), s=Depends(db)):
+    member(s, gid, u.id)
+    check_round(s, gid, data.round if data else None)
+    p = conversation(s, gid, u.id, 'santa')
+    if not s.get(Group, gid).revealed:
+        raise HTTPException(409, 'Сначала дождитесь анонса подарков')
+    record = s.get(Delivery, p.id)
+    if not record:
+        raise HTTPException(404, 'Подарок ещё не отправлен')
+    record.opened = 1
+    if s.get(Group, gid).revealed:
+        p.received = 1
+    s.commit()
+    return {'ok': True}
+
+
+from pathlib import Path
+from fastapi.staticfiles import StaticFiles
+if Path('dist').is_dir():
+    app.mount('/', StaticFiles(directory='dist', html=True), name='frontend')

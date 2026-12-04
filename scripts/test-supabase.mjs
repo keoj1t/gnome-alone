@@ -1,0 +1,67 @@
+// Real PostgreSQL engine (WASM), with only Supabase's auth schema/roles stubbed.
+import { PGlite } from '@electric-sql/pglite'
+import { readFile } from 'node:fs/promises'
+import assert from 'node:assert/strict'
+
+const db = new PGlite()
+const first = '11111111-1111-4111-8111-111111111111'
+const second = '22222222-2222-4222-8222-222222222222'
+const sql = await readFile(new URL('../supabase_init.sql', import.meta.url), 'utf8')
+try {
+  await db.exec(`
+    create role anon;
+    create role authenticated;
+    create role service_role bypassrls;
+    create schema auth;
+    create table auth.users(id uuid primary key, raw_user_meta_data jsonb default '{}', raw_app_meta_data jsonb default '{}');
+    create function auth.uid() returns uuid language sql stable as
+      'select nullif(current_setting(''request.jwt.claim.sub'', true), '''')::uuid';
+    grant usage on schema auth to authenticated;
+    grant execute on function auth.uid() to authenticated;
+  `)
+  // Existing accounts are backfilled; user-supplied Telegram identity is ignored.
+  await db.query('insert into auth.users(id, raw_user_meta_data) values ($1, $2)',
+    [first, JSON.stringify({ full_name: 'First', telegram_id: 'fake' })])
+  await db.exec(sql)
+  await db.exec(sql)
+  let result = await db.query('select * from public.profiles where id=$1', [first])
+  assert.equal(result.rows[0].full_name, 'First')
+  assert.equal(result.rows[0].telegram_id, null)
+  await db.query('insert into auth.users(id,raw_user_meta_data,raw_app_meta_data) values ($1,$2,$3)',
+    [second, JSON.stringify({ full_name: 'Second' }), JSON.stringify({ telegram_id: '200' })])
+  await db.query(`update auth.users set raw_user_meta_data='{"full_name":"Updated"}' where id=$1`, [second])
+  result = await db.query('select * from public.profiles where id=$1', [second])
+  assert.equal(result.rows[0].full_name, 'Updated')
+  assert.equal(result.rows[0].telegram_id, '200')
+  await db.query(`insert into public.users(auth_user_id,telegram,name) values ($1,'100','First'),($2,'200','Second')`, [first, second])
+  await db.exec(`
+    insert into public.groups(owner,name,budget,draw_at,gift_at,code) values(1,'Xmas',5000,now(),now()+interval '1 day','secret');
+    insert into public.members("group","user",wishlist) values(1,1,'[]'),(1,2,'["private wish"]');
+    insert into public.pairs("group",giver,receiver) values(1,1,2),(1,2,1);
+    insert into public.messages(pair,sender,text) values(2,2,'secret sender');
+  `)
+  // Rerun after inserting data, including Auth backfill and policies.
+  await db.exec(sql)
+  await db.exec(`set role authenticated; set request.jwt.claim.sub = '${first}';`)
+  for (const table of ['profiles', 'users', 'members']) {
+    const rows = await db.query(`select * from public.${table}`)
+    assert.equal(rows.rows.length, 1, `${table}: only own row is visible`)
+  }
+  await db.exec(`update public.profiles set full_name='Mine' where id='${first}'`)
+  await assert.rejects(db.exec(`update public.profiles set telegram_id='200'`), /permission denied/)
+  for (const table of ['pairs', 'messages', 'groups', 'sessions', 'draw_archives', 'auth_deletion_jobs']) {
+    await assert.rejects(db.exec(`select * from public.${table}`), /permission denied/)
+  }
+  await db.exec(`reset role; set role anon`)
+  await assert.rejects(db.exec('select * from public.profiles'), /permission denied/)
+  await db.exec(`reset role; set role service_role`)
+  assert.equal((await db.query('select * from public.pairs')).rows.length, 2)
+  await db.exec('reset role')
+  await db.query('delete from auth.users where id=$1', [second])
+  assert.equal((await db.query('select * from public.profiles where id=$1', [second])).rows.length, 0)
+  assert.equal((await db.query('select * from public.users where auth_user_id=$1', [second])).rows.length, 0)
+  assert.equal((await db.query('select * from public.pairs')).rows.length, 0)
+  console.log('Supabase SQL passed: repeated init, Auth backfill/insert/update/cascade, RLS, identity protection, private pairs/chat.')
+} finally {
+  await db.close()
+}

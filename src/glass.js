@@ -14,8 +14,15 @@ let boost = 0
 let raf = 0
 let gp = null
 let lt = 0
+const maps = new Map()
+let previousNodes = []
+let previousSizes = ''
 
 function dmap(w, h, r, B) {
+  const key = [w, h, r, B].join(':')
+  if (maps.has(key)) return maps.get(key)
+  const ratio = Math.min(1, 180 / w, 180 / h)
+  w = Math.max(1, Math.round(w * ratio)); h = Math.max(1, Math.round(h * ratio)); r *= ratio; B *= ratio
   const c = document.createElement('canvas')
   c.width = w
   c.height = h
@@ -59,17 +66,24 @@ function dmap(w, h, r, B) {
       d[k + 3] = 255
     }
   x.putImageData(im, 0, 0)
-  return c.toDataURL()
+  const result = c.toDataURL()
+  if (maps.size >= 64) maps.delete(maps.keys().next().value)
+  maps.set(key, result)
+  return result
 }
 
 export function glassify() {
   if (!CH) return
   const sv = document.getElementById('gf')
   if (!sv) return
+  const nodes = [...document.querySelectorAll('.card,.sw,.seg,.fly')].filter(el => !el.closest('dialog') && el.offsetHeight > 0).slice(0, 18)
+  const sizes = nodes.map(el => `${el.offsetWidth}:${el.offsetHeight}`).join('|')
+  if (sizes === previousSizes && nodes.length === previousNodes.length && nodes.every((el, i) => el === previousNodes[i])) return
+  previousNodes = nodes; previousSizes = sizes
   const L = []
   let h = ''
   FL.length = 0
-  document.querySelectorAll('.card,.sw,.nav,.seg,.fly').forEach((el) => {
+  nodes.forEach((el) => {
     const w = Math.round(el.offsetWidth)
     const ht = Math.round(el.offsetHeight)
     if (w < 20 || ht < 20) return
@@ -97,7 +111,7 @@ function tick() {
   vel *= 0.9
   boost += (t - boost) * 0.2
   const m = 1 + boost * 1.2
-  FL.forEach((f) => f.n.forEach((e, i) => e.setAttribute('scale', (f.b[i] * m).toFixed(1))))
+  FL.slice(0, 10).forEach((f) => f.n.forEach((e, i) => e.setAttribute('scale', (f.b[i] * m).toFixed(1))))
   if (held || vel > 0.01 || boost > 0.01) raf = requestAnimationFrame(tick)
   else raf = 0
 }
@@ -126,7 +140,7 @@ function up() {
 function down(e) {
   held = true
   kick()
-  gp = e.target.closest('.card,.sw,.nav')
+  gp = e.target.closest('.card,.sw')
   if (gp) {
     gp.classList.add('gp')
     mv(e)
@@ -135,6 +149,15 @@ function down(e) {
 
 // Подписки на события; возвращает функцию отписки.
 export function initGlass(view) {
+  let glassTimer
+  const scheduleGlass = () => {
+    clearTimeout(glassTimer)
+    glassTimer = setTimeout(glassify, 100)
+  }
+  const observer = new MutationObserver(scheduleGlass)
+  observer.observe(view, { childList: true, subtree: true })
+  view.addEventListener('load', scheduleGlass, true)
+  view.addEventListener('toggle', scheduleGlass, true)
   const onScroll = () => {
     vel = Math.min(1, Math.abs(view.scrollTop - lt) / 14 + vel * 0.5)
     lt = view.scrollTop
@@ -148,6 +171,10 @@ export function initGlass(view) {
   addEventListener('resize', glassify)
   if (document.fonts) document.fonts.ready.then(glassify)
   return () => {
+    observer.disconnect()
+    clearTimeout(glassTimer)
+    view.removeEventListener('load', scheduleGlass, true)
+    view.removeEventListener('toggle', scheduleGlass, true)
     document.removeEventListener('pointerdown', down)
     document.removeEventListener('pointermove', mv)
     document.removeEventListener('pointerup', up)

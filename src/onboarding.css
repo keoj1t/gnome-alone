@@ -1,0 +1,24 @@
+.view:has(.onboarding){padding:0;overflow:hidden}
+.exchange{animation:flow-enter .55s cubic-bezier(.2,.8,.2,1) both}
+.app:has(.onboarding)>.nav{opacity:0;pointer-events:none}
+.onboarding{position:absolute;inset:0;z-index:5;display:flex;flex-direction:column;padding:24px 22px 20px;background:radial-gradient(ellipse at 50% 34%,#214e35 0,transparent 65%),#0e2a1e;overflow:auto;letter-spacing:-.025em}
+.flow-header{display:flex;align-items:center;justify-content:space-between;gap:12px;color:#a3bd9c;font:9px Inter, sans-serif;letter-spacing:.12em;min-height:30px}
+.flow-header button{border:1px solid #51755b;color:var(--ivory);background:transparent;border-radius:50%;width:30px;height:30px;cursor:pointer}
+.flow-stage{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:16px;padding:16px 0;animation:flow-enter .55s cubic-bezier(.2,.8,.2,1) both}
+.flow-stage h1{font-size:clamp(26px,7vw,35px);line-height:1.15;letter-spacing:-.045em}.flow-welcome h1,.flow-success h1,.flow-auth h1{font-family:Inter, sans-serif;font-weight:700!important;font-size:clamp(23px,6.3vw,32px);letter-spacing:-.055em}
+.flow-eyebrow{display:block;color:#b3cdaa;font:10px Inter, sans-serif;letter-spacing:.12em;margin-bottom:10px}.flow-caption{font-size:14px;line-height:1.6;color:#b3c8b7;max-width:310px;margin:10px auto 16px}.flow-stage>.btn{max-width:340px;margin-top:0}.flow-stage .btn{min-height:50px}
+.flow-character{height:145px;width:160px;display:grid;place-items:center;position:relative;margin-bottom:8px;flex:none}.gnome-sprite{position:relative;animation:gnome-idle 1.3s steps(4,end) infinite;transform-origin:50% 100%;z-index:1}.gnome-sprite svg{max-height:136px;max-width:150px}.gnome-shadow{position:absolute;bottom:3px;width:70px;height:9px;background:#061c12;border-radius:50%;animation:gnome-shadow 1.3s steps(4,end) infinite}.pixel-spark{position:absolute;color:#e9c46a;font-size:18px;animation:gnome-spark 1.6s steps(2,end) infinite}.spark-one{top:30px;left:5px}.spark-two{top:60px;right:3px;animation-delay:.5s}
+.flow-question{width:100%}.flow-question input{margin:12px 0 6px;min-height:54px;font-size:18px;border:1px solid #41664d;background:rgba(6,26,16,.45)}.flow-question input[type=date],.flow-question input[type=time]{text-align:center;min-width:0;color-scheme:dark}.flow-question input[type=range]{accent-color:#91bc8b;border:0;background:none;padding:0;min-height:30px;box-shadow:none;width:100%}
+.budget-value{display:flex;align-items:center;justify-content:center;gap:8px;margin-top:18px;font-size:32px}.budget-value input{max-width:210px;text-align:center;font-size:36px;background:none;border:0;box-shadow:none;padding:6px}.budget-value input::-webkit-inner-spin-button{appearance:none}.budget-scale{display:flex;justify-content:space-between;font-size:11px;color:#9fbba9;margin-bottom:16px}.flow-back{margin-top:14px;background:none;border:0;color:#aac2ad;padding:10px;cursor:pointer}.flow-footer{font:9px Inter, sans-serif;letter-spacing:.09em;text-align:center;color:#7f9d84;padding-top:12px}.flow-error{color:#ffc4b5;font-size:13px;line-height:1.5;margin:12px 0}.pixel-loader{height:8px;width:130px;border:1px solid #62876a;padding:1px;overflow:hidden}.pixel-loader i{display:block;width:35%;height:100%;background:#c3d9aa;animation:factory-load 1.3s steps(7,end) infinite}.loading-dots{animation:gnome-spark 1s steps(2,end) infinite}.factory-stamp{display:flex;align-items:center;gap:16px;animation:stamp-in .45s .3s both}.factory-stamp span{color:#b9dc9b;font:16px Inter, sans-serif;border:2px dashed #8bb17a;padding:10px;transform:rotate(-8deg)}
+.new-group{position:absolute;top:24px;right:20px;width:30px;height:30px;display:grid;place-items:center;border-radius:50%;border:1px solid #61826a;background:#234530;color:var(--ivory);font-size:23px;cursor:pointer}.exchange>select{width:calc(100% - 42px)}
+@keyframes flow-enter{from{opacity:0;transform:translateY(22px) scale(.98);filter:blur(4px)}to{opacity:1;transform:none;filter:none}}
+@keyframes gnome-idle{0%,100%{transform:translateY(0) rotate(-2deg)}50%{transform:translateY(-8px) rotate(2deg)}}
+@keyframes gnome-shadow{50%{transform:scaleX(.8);opacity:.65}}
+@keyframes gnome-spark{50%{opacity:.25;transform:scale(.8)}}
+@keyframes factory-load{from{transform:translateX(-105%)}to{transform:translateX(390%)}}
+@keyframes stamp-in{from{opacity:0;transform:scale(1.4) rotate(8deg)}to{opacity:1;transform:none}}
+@media(max-height:700px){.flow-character{height:105px;margin:0}.gnome-sprite svg{max-height:100px}.flow-stage{gap:10px}.flow-caption{margin:8px auto}.onboarding{padding-top:12px}}
+@media(prefers-reduced-motion:reduce){.flow-stage,.gnome-sprite,.gnome-shadow,.pixel-spark,.pixel-loader i,.factory-stamp{animation:none}}
+
+
+.inter-display{font-family:Inter,sans-serif;font-weight:700!important;line-height:1.1;letter-spacing:-.055em}

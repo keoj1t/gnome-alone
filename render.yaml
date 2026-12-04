@@ -1,0 +1,36 @@
+# Deploy via New > Blueprint. Set the prompted secret values before starting.
+services:
+  - type: web
+    name: gnome-alone-api
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_ANON_KEY
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: SUPABASE_TELEGRAM_SECRET
+        generateValue: true
+      - key: BOT_TOKEN
+        sync: false
+      - key: BOT_MODE
+        value: webhook
+      - key: TELEGRAM_WEBHOOK_SECRET
+        generateValue: true
+      - key: APP_URL
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
+      - key: AUTH_PROVIDER
+        value: supabase
+      - key: AUTO_CREATE_TABLES
+        value: "false"
+      - key: DEV_AUTH
+        value: "false"
+      - key: PRODUCT_BROWSER
+        value: "true"

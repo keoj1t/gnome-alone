@@ -1,4 +1,4 @@
-import { P, GL } from './sprites.js'
+import { P } from './sprites.js'
 
 export function Px({ m, s, pal = P }) {
   const rects = []
@@ -20,40 +20,6 @@ export function Px({ m, s, pal = P }) {
   )
 }
 
-export function PixText({ lines, s }) {
-  const rows = []
-  let W = 0
-  lines.forEach((w, li) => {
-    for (let r = 0; r < 7; r++) {
-      let t = ''
-      ;[...w].forEach((ch, ci) => {
-        t += (ci ? '.' : '') + GL[ch][r]
-      })
-      rows[li * 9 + r] = t
-      W = Math.max(W, t.length)
-    }
-  })
-  const H = lines.length * 9 - 2
-  const a = []
-  const b = []
-  rows.forEach((t, y) => {
-    ;[...t].forEach((c, x) => {
-      if (c === 'X') {
-        a.push(<rect key={'a' + x + '-' + y} x={x + 1} y={y + 1} width="1" height="1" fill="#d6402f" />)
-        b.push(<rect key={'b' + x + '-' + y} x={x} y={y} width="1" height="1" fill="#f3eedc" />)
-      }
-    })
-  })
-  return (
-    <svg
-      viewBox={'0 0 ' + (W + 1) + ' ' + (H + 1)}
-      width={(W + 1) * s}
-      height={(H + 1) * s}
-      shapeRendering="crispEdges"
-      aria-hidden="true"
-    >
-      {a}
-      {b}
-    </svg>
-  )
+export function PixText({ lines, s = 4 }) {
+  return <span className="inter-display" style={{ fontSize: s * 7 }}>{lines.map((line, i) => <span key={i} style={{ display: 'block' }}>{line}</span>)}</span>
 }

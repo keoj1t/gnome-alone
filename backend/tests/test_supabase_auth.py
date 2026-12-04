@@ -1,0 +1,103 @@
+import hashlib
+import hmac
+import json
+import time
+from urllib.parse import urlencode
+
+import httpx
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import Session
+from sqlalchemy.pool import StaticPool
+
+from backend import main, supabase_auth
+from backend.database import ISODateTime
+from sqlalchemy.dialects import postgresql
+
+
+def test_supabase_telegram_login_refresh_and_delete(monkeypatch):
+    engine = create_engine('sqlite://', connect_args={'check_same_thread': False}, poolclass=StaticPool)
+    main.Base.metadata.create_all(engine)
+    with engine.begin() as connection:
+        connection.exec_driver_sql("attach database ':memory:' as public")
+        connection.exec_driver_sql('create table public.profiles(id text, telegram_id text)')
+    monkeypatch.setattr(main, 'engine', engine)
+    monkeypatch.setattr(main, 'TOKEN', 'test-bot-token')
+    monkeypatch.setenv('AUTH_PROVIDER', 'supabase')
+    monkeypatch.setenv('DEV_AUTH', 'false')
+    monkeypatch.setenv('SUPABASE_URL', 'https://test.supabase.co')
+    monkeypatch.setenv('SUPABASE_ANON_KEY', 'public-test-key')
+    monkeypatch.setenv('SUPABASE_SERVICE_ROLE_KEY', 'private-test-key')
+    monkeypatch.setenv('SUPABASE_TELEGRAM_SECRET', 's' * 40)
+    uid = '11111111-1111-4111-8111-111111111111'
+    calls = []
+    deleting = {'fail': True}
+    identity = {'id': uid, 'app_metadata': {'telegram_id': '123'}}
+
+    def remote(method, url, *, headers, json, timeout):
+        path = url.split('/auth/v1/')[1]
+        calls.append((method, path, headers, json))
+        if path.startswith('admin/'):
+            assert headers['apikey'] == 'private-test-key'
+        else:
+            assert headers['apikey'] == 'public-test-key'
+        if method == 'DELETE':
+            return httpx.Response(503 if deleting['fail'] else 200, json={})
+        if path == 'admin/users':
+            assert json['app_metadata'] == {'telegram_id': '123'}
+            assert json['email_confirm'] is True
+            assert 'password' in json and json['password'] != main.TOKEN
+            return httpx.Response(200, json=identity)
+        if path == 'user':
+            if headers['Authorization'] != 'Bearer access-token':
+                return httpx.Response(401, json={})
+            return httpx.Response(200, json=identity)
+        if path.startswith('token?'):
+            if 'refresh_token' in json:
+                assert json['refresh_token'] == 'refresh-token'
+            return httpx.Response(200, json={'access_token': 'access-token', 'refresh_token': 'refresh-token', 'expires_in': 3600, 'user': identity})
+        return httpx.Response(200, json=identity)
+
+    monkeypatch.setattr(supabase_auth.httpx, 'request', remote)
+    values = {'auth_date': str(int(time.time())), 'user': json.dumps({'id': 123, 'first_name': 'Snow', 'username': 'snow'})}
+    check = '\n'.join(f'{k}={v}' for k, v in sorted(values.items()))
+    secret = hmac.new(b'WebAppData', main.TOKEN.encode(), hashlib.sha256).digest()
+    values['hash'] = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
+    payload = {'init_data': urlencode(values)}
+    client = TestClient(main.app)
+    assert client.post('/api/auth', json={'dev_id': '123'}).status_code == 401
+    response = client.post('/api/auth', json=payload)
+    assert response.status_code == 200, response.text
+    assert response.json()['refresh_token'] == 'refresh-token'
+    assert 'private-test-key' not in response.text
+    headers = {'Authorization': 'Bearer access-token'}
+    user = client.get('/api/me', headers=headers).json()
+    assert user['name'] == 'Snow' and user['username'] == 'snow'
+    assert client.get('/api/me', headers={'Authorization': 'Bearer forged'}).status_code == 401
+    assert client.post('/api/auth/resume', json=payload, headers=headers).status_code == 200
+    assert client.post('/api/auth/refresh', json={'refresh_token': 'refresh-token'}).status_code == 200
+    # A second login reuses the linked Supabase account, without creating another.
+    assert client.post('/api/auth', json=payload).status_code == 200
+    assert len([c for c in calls if c[:2] == ('POST', 'admin/users')]) == 1
+    assert client.delete('/api/me', headers=headers).status_code == 200
+    assert client.get('/api/me', headers=headers).status_code == 401
+    with Session(engine) as session:
+        assert session.scalar(select(main.User)).auth_user_id is None
+        assert session.scalar(select(main.AuthDeletionJob)) is not None
+    # Temporary Auth outage cannot resurrect an account awaiting erasure.
+    assert client.post('/api/auth', json=payload).status_code == 409
+    deleting['fail'] = False
+    main.cleanup_auth_deletions()
+    with Session(engine) as session:
+        assert session.scalar(select(main.AuthDeletionJob)) is None
+
+
+def test_postgres_timestamps_keep_api_iso_format():
+    from datetime import datetime, timezone
+    adapter = ISODateTime()
+    dialect = postgresql.dialect()
+    iso = '2026-12-25T12:00:00+00:00'
+    assert str(adapter.load_dialect_impl(dialect)) == 'DATETIME'
+    value = adapter.process_bind_param(iso, dialect)
+    assert value == datetime(2026, 12, 25, 12, tzinfo=timezone.utc)
+    assert adapter.process_result_value(value, dialect) == iso

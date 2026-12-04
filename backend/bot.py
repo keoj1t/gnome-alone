@@ -1,0 +1,120 @@
+"""Telegram webhook for the shared API process; optional local polling launcher."""
+import asyncio
+import hashlib
+import logging
+import os
+from urllib.parse import urlsplit
+
+import httpx
+from dotenv import load_dotenv
+
+load_dotenv()
+WEBHOOK_PATH = '/api/telegram/webhook'
+
+
+def webhook_enabled():
+    return os.getenv('BOT_MODE', 'disabled') == 'webhook'
+
+
+def webhook_secret():
+    secret = os.getenv('TELEGRAM_WEBHOOK_SECRET', '')
+    if not 32 <= len(secret) <= 256:
+        raise RuntimeError('TELEGRAM_WEBHOOK_SECRET must be 32-256 characters')
+    # Render generates base64 secrets. Hex ensures Telegram's restricted header
+    # alphabet is respected even when the original contains + / or =.
+    return hashlib.sha256(secret.encode()).hexdigest()
+
+
+def webhook_config():
+    token = os.getenv('BOT_TOKEN', '')
+    app_url = os.getenv('APP_URL', '').rstrip('/')
+    base = (os.getenv('TELEGRAM_WEBHOOK_BASE_URL') or os.getenv('RENDER_EXTERNAL_URL', '')).rstrip('/')
+    secret = webhook_secret()
+    if not token:
+        raise RuntimeError('Webhook requires BOT_TOKEN')
+    for name, url in [('APP_URL', app_url), ('TELEGRAM_WEBHOOK_BASE_URL or RENDER_EXTERNAL_URL', base)]:
+        parts = urlsplit(url)
+        if parts.scheme != 'https' or not parts.netloc or parts.username or parts.password or parts.query or parts.fragment:
+            raise RuntimeError(name + ' must be a public HTTPS URL without credentials/query/fragment')
+    if urlsplit(base).path not in ('', '/'):
+        raise RuntimeError('Webhook base URL must contain only the API origin')
+    return token, app_url, base + WEBHOOK_PATH, secret
+
+
+def start_reply(update, app_url):
+    message = update.get('message')
+    if not isinstance(message, dict):
+        return None
+    chat, text = message.get('chat'), message.get('text')
+    if not isinstance(chat, dict) or chat.get('type') != 'private' or not isinstance(chat.get('id'), int) or not isinstance(text, str):
+        return None
+    command = text.split(maxsplit=1)[0].split('@', 1)[0] if text.strip() else ''
+    if command != '/start':
+        return None
+    return {'method': 'sendMessage', 'chat_id': chat['id'],
+            'text': '🎃 Добро пожаловать в Gnome Alone!',
+            'reply_markup': {'inline_keyboard': [[{'text': 'Открыть Тайного Санту', 'web_app': {'url': app_url}}]]}}
+
+
+async def configure_webhook():
+    """Retry setup without delaying HTTP startup (including Render cold starts)."""
+    token, app_url, webhook_url, secret = webhook_config()
+    async with httpx.AsyncClient(timeout=15) as client:
+        while True:
+            try:
+                for method, payload in [
+                    ('setChatMenuButton', {'menu_button': {'type': 'web_app', 'text': 'Gnome Alone', 'web_app': {'url': app_url}}}),
+                    ('setWebhook', {'url': webhook_url, 'secret_token': secret,
+                                    'allowed_updates': ['message'], 'max_connections': 4,
+                                    'drop_pending_updates': False}),
+                ]:
+                    response = await client.post(f'https://api.telegram.org/bot{token}/{method}', json=payload)
+                    if not response.is_success or not response.json().get('ok'):
+                        raise ValueError('Telegram rejected configuration')
+                logging.info('Telegram webhook configured')
+                return
+            except (httpx.HTTPError, ValueError):
+                # HTTP exceptions can contain the bot token in their URL. Never log them.
+                logging.warning('Telegram webhook setup failed; retrying in 30 seconds')
+                await asyncio.sleep(30)
+
+
+async def main():
+    """Local polling only. Render starts just uvicorn and uses the webhook route."""
+    if webhook_enabled():
+        raise RuntimeError('BOT_MODE=webhook: start backend.main with uvicorn; do not start a separate polling bot')
+    token, app_url = os.environ['BOT_TOKEN'], os.environ['APP_URL']
+    if not token or not app_url.startswith('https://'):
+        raise RuntimeError('Set BOT_TOKEN and HTTPS APP_URL')
+    base = f'https://api.telegram.org/bot{token}/'
+    async with httpx.AsyncClient(timeout=40) as client:
+        info = await client.post(base + 'getWebhookInfo')
+        if not info.is_success or not info.json().get('ok'):
+            raise RuntimeError('Cannot check Telegram webhook')
+        if info.json()['result'].get('url'):
+            raise RuntimeError('A webhook is active. Stop the webhook deployment before switching to local polling')
+        result = await client.post(base + 'setChatMenuButton', json={'menu_button': {'type': 'web_app', 'text': 'Gnome Alone', 'web_app': {'url': app_url}}})
+        if not result.is_success or not result.json().get('ok'):
+            raise RuntimeError('Cannot configure bot menu')
+        offset = 0
+        while True:
+            try:
+                response = await client.post(base + 'getUpdates', json={'offset': offset, 'timeout': 25})
+                data = response.json()
+                if response.status_code == 409:
+                    raise RuntimeError('Telegram polling conflict: another poller or webhook is active')
+                if not response.is_success or not data.get('ok'):
+                    await asyncio.sleep(5)
+                    continue
+                for update in data.get('result', []):
+                    offset = update['update_id'] + 1
+                    reply = start_reply(update, app_url)
+                    if reply:
+                        reply.pop('method')
+                        await client.post(base + 'sendMessage', json=reply)
+            except (httpx.HTTPError, ValueError):
+                await asyncio.sleep(5)
+
+
+if __name__ == '__main__':
+    asyncio.run(main())

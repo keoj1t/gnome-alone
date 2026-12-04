@@ -1,0 +1,96 @@
+import DrawPanel from './DrawPanel.jsx'
+import GroupProgress from './GroupProgress.jsx'
+import Character, { CharacterEditor } from './Character.jsx'
+import WishlistPanel from './WishlistPanel.jsx'
+import GiftExperience, { GiftComposer } from './GiftExperience.jsx'
+import GroupSwitcher from './GroupSwitcher.jsx'
+import Onboarding from './Onboarding.jsx'
+import WishProduct, { ProductImport, ManualProductFields } from './WishProduct.jsx'
+import { useEffect, useRef, useState } from 'react'
+import { api, login, clearLogin } from './api'
+export default function Exchange({ tab, hero, art, toast, onUpdate, sleigh, onHome }) {
+  const [booting, setBooting] = useState(true), [flow, setFlow] = useState('')
+  const [me, setMe] = useState(null), [groups, setGroups] = useState([]), [gid, setGid] = useState(null)
+  const activeGroup = useRef(gid)
+  activeGroup.current = gid
+  const [g, setG] = useState(null), [error, setError] = useState(''), [busy, setBusy] = useState(false)
+  const [mode, setMode] = useState('santa'), [messages, setMessages] = useState([])
+
+  const [avoid, setAvoid] = useState(''), [editingCharacter, setEditingCharacter] = useState(false)
+  const [text, setText] = useState(''), [deleting, setDeleting] = useState(false)
+  async function refresh(id = gid) {
+    const list = await api('/groups'); setGroups(list)
+    if (id) { const value = await api('/groups/' + id); if (activeGroup.current === id) { setG(value); onUpdate?.() } }
+  }
+  async function run(fn) {
+    if (busy) return
+    setBusy(true); setError('')
+    try { await fn() } catch (e) { setError(e.message) } finally { setBusy(false) }
+  }
+  useEffect(() => {
+    let active = true
+    ;(async () => {
+      try {
+        await Promise.all([login(), new Promise(resolve => setTimeout(resolve, 800))])
+        const [user, list] = await Promise.all([api('/me'), api('/groups')])
+        if (!active) return
+        setMe(user); setGroups(list); setGid(list[0]?.id || null)
+        setFlow(list.length ? '' : 'welcome')
+        const invite = window.Telegram?.WebApp?.initDataUnsafe?.start_param || new URLSearchParams(location.search).get('join')
+        if (invite) {
+          const joined = await api('/groups/join', 'POST', { code: invite })
+          if (active) { setGid(joined.id); await refresh(joined.id); setFlow('') }
+        }
+      } catch (e) { if (active) setError(e.message) }
+      finally { if (active) setBooting(false) }
+    })()
+    return () => { active = false }
+  }, [])
+  useEffect(() => {
+    setG(null)
+    if (!gid) return
+    refresh(gid).catch(e => setError(e.message))
+    const timer = setInterval(() => { if (!document.hidden && !document.querySelector('dialog[open]')) refresh(gid).catch(e => setError(e.message)) }, 6000)
+    return () => clearInterval(timer)
+  }, [gid])
+  useEffect(() => { if (g) setAvoid(g.avoid) }, [g?.id, g?.avoid])
+  useEffect(() => {
+    setMessages([])
+    if (!gid || !g?.drawn || tab !== 3) return
+    const read = () => api(`/groups/${gid}/chat/${mode}`).then(setMessages).catch(e => setError(e.message))
+    read(); const timer = setInterval(() => { if (!document.hidden) read() }, 5000); return () => clearInterval(timer)
+  }, [gid, mode, tab, g?.drawn, g?.round])
+  const mutate = (path, method = 'POST', data) => run(async () => { await api(`/groups/${gid}${path}`, method, path.startsWith('/status/') ? { ...data, round: g.round } : data); await refresh(); toast('Сохранено') })
+  const wish = (items, value = avoid) => mutate('/wishlist', 'PUT', { items, avoid: value })
+  const date = value => new Date(value).toLocaleString('ru-RU', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
+  const wishes = items => items.length ? items.map((i, k) => <WishProduct key={k} item={i} />) : <p className="sub">Пока пусто</p>
+  if (booting || !me || flow || (!groups.length && !gid)) return <Onboarding initialStep={flow || 'choice'} loading={booting} authenticated={Boolean(me)} authError={error} welcome={flow === 'welcome'} canClose={groups.length > 0} onClose={() => setFlow('')} onComplete={async id => { setGid(id); await refresh(id); setFlow(''); onHome?.() }} />
+  return <div className="exchange">
+    {error && <div role="alert" className="ban">{error}</div>}
+    {!me ? <>{hero('Gnome Alone', 'Вход через Telegram', art)}<p className="sub">{busy ? 'Подключаемся…' : 'Откройте Mini App из вашего бота. Для локальной разработки включите DEV_AUTH в .env.'}</p><button className="btn" onClick={() => location.reload()}>Повторить</button></> : <>
+    {groups.length > 0 && <GroupSwitcher groups={groups} selected={gid} onSelect={setGid} onOpen={setFlow} />}
+    {!g && <div className="card" role="status">Загружаем группу…</div>}
+    {g && tab === 0 && <>
+      {g.drawn && <div className="ban draw-complete-banner"><span>Жеребьёвка проведена</span><time>{g.drawn_at ? new Date(g.drawn_at).toLocaleString('ru-RU') : ''}</time></div>}
+      {hero(<span className="candy-title">{g.name}</span>, 'Тайный Санта', art)}
+      <div className="card row"><div className="stat"><b>{g.budget.toLocaleString()} ₸</b><span>бюджет</span></div><div className="stat"><b>{date(g.draw_at)}</b><span>жеребьёвка</span></div><div className="stat"><b>{date(g.gift_at)}</b><span>вручение</span></div></div>
+      <GroupProgress group={g} onRefresh={refresh} />
+      {sleigh?.(g.progress.bought, g.progress.total)}
+      <h2>Участники</h2><div className="card">{g.members.map((p, i) => <div className="pl" key={p.id}><Character value={p.character} size={42} /><div>{p.name}</div><span className={'chip ' + (p.ready ? 'ok' : '')}>{p.ready ? 'вишлист готов' : 'ждём'}</span></div>)}</div>
+      <button className="btn iv" onClick={() => run(async () => { await navigator.clipboard.writeText(g.code); toast('Код скопирован') })}>Код: {g.code}</button>
+      <button className="btn ol" onClick={() => run(async () => { await navigator.clipboard.writeText(`${location.origin}/?join=${g.code}`); toast('Ссылка скопирована') })}>Скопировать ссылку</button>
+      {g.owner && !g.drawn && <DrawPanel group={g} onRefresh={refresh} />}
+
+
+
+    </>}
+    {g && tab === 1 && <>{hero('Вишлист', 'Что хочу получить', art)}<WishlistPanel key={g.id} group={g} ownerId={me.id} avoid={avoid} setAvoid={setAvoid} saveAvoid={() => wish(g.wishlist)} onSave={async items => { await api(`/groups/${gid}/wishlist`, 'PUT', { items, avoid }); await refresh(); toast('Сохранено') }} /></>}
+
+    {g && tab === 2 && <>{hero(g.recipient?.name || 'Твой получатель', g.drawn ? 'Сохрани это в секрете' : 'Появится после жеребьёвки', art)}{g.recipient && <><GiftComposer key={g.id + ':' + g.round} group={g} onSent={refresh} /><div className="ban">Вручение: {date(g.gift_at)}</div><h2>Вишлист</h2><div className="card">{wishes(g.recipient.wishlist)}<div className="item"><b>Не дарить</b><p>{g.recipient.avoid || 'Не указано'}</p></div></div><button className="btn" disabled={busy || g.revealed} onClick={() => mutate('/status/bought', 'PUT', { value: !g.recipient.bought })}>{g.recipient.bought ? '✓ Подарок куплен — отменить' : 'Отметить: подарок куплен'}</button><h2>Мой подарок</h2><div className="ban">{g.received ? 'DELIVERED TO THE FACTORY' : g.revealed ? 'Завершите историю вручения, чтобы получить подарок' : 'Получение откроется после анонса подарков'}</div></>}</>}
+    {g && tab === 3 && <>{hero('Чат', 'Имя Санты скрыто', art)}{g.drawn ? <><div className="sw">{[['santa', 'Мой Санта'], ['gift', 'Мой получатель']].map(([m, label]) => <button key={m} className={mode === m ? 'on' : ''} onClick={() => setMode(m)}>{label}</button>)}</div><div className="msgs">{messages.map(m => <div key={m.id} className={'m ' + m.w}><small>{m.w === 'me' ? 'Ты' : mode === 'santa' ? 'Твой Санта' : 'Получатель'}</small>{m.t}</div>)}</div><form className="row" onSubmit={e => { e.preventDefault(); run(async () => { await api(`/groups/${gid}/chat/${mode}`, 'POST', { text, round: g.round }); setText(''); setMessages(await api(`/groups/${gid}/chat/${mode}`)) }) }}><input required maxLength={4000} placeholder="Сообщение" value={text} onChange={e => setText(e.target.value)} /><button className="btn" style={{ width: 'auto' }} disabled={busy}>Отправить</button></form></> : <div className="card">Чат откроется после жеребьёвки</div>}</>}
+    {tab === 4 && <>{hero(me.name, me.username ? '@' + me.username : me.telegram_linked ? 'Telegram' : 'Local preview', <button className="character-edit" aria-label="Edit character" onClick={() => setEditingCharacter(true)}><Character value={me.character} size={76} /><span aria-hidden="true">&#9998;</span></button>)}<h2>Уведомления</h2><div className="card">{[['d', 'Жеребьёвка'], ['m', 'Новое сообщение'], ['r', 'Дата вручения']].map(([key, label]) => <div className="tog" key={key}>{label}<button aria-label={label} className={me.settings[key] ? 'on' : ''} onClick={() => run(async () => { const settings = { ...me.settings, [key]: !me.settings[key] }; await api('/me/settings', 'PUT', settings); setMe({ ...me, settings }) })} /></div>)}</div>{g?.owner && <DrawPanel group={g} onRefresh={refresh} onlyRedraw />}<button className="btn ol" onClick={() => setDeleting(!deleting)}>Удалить аккаунт</button>{deleting && <div className="card"><p>Удалить профиль, вишлист и ваши сообщения?</p><button className="btn" disabled={busy} onClick={() => run(async () => { await api('/me', 'DELETE'); clearLogin(); setMe(null); setG(null); setGroups([]); setError('Аккаунт удалён') })}>Подтвердить удаление</button></div>}</>}
+    </>}
+    {g && (tab === 0 || tab === 2) && <GiftExperience key={g.id + ':' + g.round} group={g} onOpened={refresh} />}
+    {editingCharacter && <CharacterEditor value={me.character} onClose={() => setEditingCharacter(false)} onSave={async value => { const saved = await api('/me/character', 'PUT', value); setMe({ ...me, character: saved }); await refresh() }} />}
+  </div>
+}
